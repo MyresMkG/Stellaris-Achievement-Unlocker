@@ -1,544 +1,116 @@
-# achievement_unlocker —— 运行时成就解锁 + 铁人控制台解锁 DLL
+# Stellaris Achievement & Ironman Console Unlocker
 
-配合 `stellaris_mod_injector` 使用：把编译好的 `achievement_unlocker.dll` 放进游戏根目录的
-`injected_mods\`，注入器会自动把它注入 `stellaris.exe`。**不修改任何游戏文件**，所有改动
-只在进程内存里，重启游戏即消失。
+English | [简体中文](README_zh.md)
 
-## 当前修订 r9（2026-11-19）：旧存档修复
+[![Platform](https://img.shields.io/badge/platform-Windows%20x64-blue)](#compatibility)
+[![Build](https://img.shields.io/badge/build-r9.2-green)](#compatibility)
 
-**新增第 9 个点（不是字节补丁）：让"存档里没有活跃成就清单"的旧档重新获得成就。**
+A native **Windows x64** runtime patch plugin for **Stellaris** that keeps achievements enabled with mods, console commands, and previously flagged saves, unlocks the developer console in Ironman mode, and repairs legacy saves whose active achievement list was stripped. All changes happen strictly in memory—no game files are modified on disk.
 
-背景见下面《已知残留》：在成就被禁用期间存的档，活跃成就清单（token `0x2fbb`）是空的，
-读档后 `Update()` 遍历的活跃列表为 0 条，八个字节补丁一个都救不回来——缺的是**数据**不是标志位。
+## Features
 
-r9 用的是游戏里的第二条构建路径：开新局时走的 `OnGameStart(CEventScope&)`。它不读存档，
-而是从成就目录（启动时读 `common/achievements.txt`）重建列表，跳过 Steam 已解锁的条目、
-尊重每条自己的 `possible` 块。`Update(CEventScope&)` 是唯一手里已经有合法 scope 的调用者，
-所以把**游戏帧更新里那条唯一的 `call Update`** 改指到一个桩，再用现成的
-(manager, scope) 参数补调一次 `OnGameStart(CEventScope&)`。
+- **Achievements with mods & console**: Removes the runtime checksum restriction and prevents console command execution or loading previously flagged saves from disabling achievements.
+- **Ironman console unlocked**: Allows opening (`~`) and running console commands in Ironman saves without altering the `is_ironman` script trigger.
+- **Old-save achievement repair**: Installs a minimal 4-byte hook on `CAchievementsManager::Update` to rebuild an empty active achievement list via the engine's `OnGameStart` path. Saving once afterward permanently restores the list in that save file.
+- **Clean version display (optional)**: Suppresses the yellow modified-checksum highlight and the "checksum is modified" tooltip on the version string. Can be turned off via a toggle file.
+- **Runtime manager guard**: Cross-checks `CAchievementsManager::AccessInstance()` via two independent derivations before maintaining valid manager flags every 200 ms, refusing to write if validation fails.
 
-改动只有 **4 字节**（call 的 rel32），不加 trampoline、不碰函数序言（本工具没有反汇编器）。
-DLL 不保证落在 rel32 的 ±2 GB 内，所以先在模块附近 `VirtualAlloc` 一小页写入
-`mov rax,<hook>; jmp rax` 的桩，call 指向桩；写入顺序是"桩 → 记录真实地址 → 改 call"。
+## Installation
 
-定位不用版本表，四条约束（逐版验证过唯一命中）：
-1. 候选 `OnGameStart`：某条 `call` 的目标函数开头 0x40 字节里同时出现 `89 ?? 44` 与 `89 ?? 7c`
-   （它第一件事就是清零这两个计数器）；
-2. 候选调用点：这条 `call` 之前 20 字节内有 `85 00 00 00`（`cmp [this+0x85], 0`）和一条短 jcc；
-3. `Update` 入口 = 该调用点上方最近的函数起始（`C3` + `CC` 填充）；
-4. 要改的 `call` = 全镜像唯一一条直接调用 `Update` 的 `E8`。
+### Prerequisites
 
-本机 10 个构建全部定位成功，四项漂移检查不变：**4.2.4、4.4.1–4.4.6、4.5.1–4.5.4**。
-离线记录见 `build\compatibility\`。
+Install and enable `stellaris_mod_injector` (proxy DLL or external EXE injector).
 
-### r9.1 加固（2026-11-19）
+### Steps
 
-审计后把定位链从三条判据加到五条，方向一律是"宁可不用，也不猜着装"：
+1. Place `achievement_unlocker.dll` inside a one-level subdirectory under `<Stellaris>/injected_mods/`:
 
-1. **窗口放宽 + 不再被假命中吞掉**：`GuardsOnGameStart` 以前遇到窗口里**第一个**
-   `85 00 00 00` 就返回（那个位置不是真守卫就整个失败，实测真守卫只在调用点前 7–9 字节），
-   现在扫完整个窗口；窗口 20 → 48 字节，`OnGameStart` 头部窗口 0x40 → 0x48。
-2. **入口序言校验**：`Update` 入口前 0x30 字节内必须有 `48 83 EC` / `48 81 EC` /
-   `48 89 5C 24` 之一（三种序言形态分别对应 4.2.4 / 4.4.x / 4.5.x）。
-3. **新增交叉校验（最有用的一条）**：要改的那条 `call` 前 64 字节内必须有一条 `E8` 指向
-   `AccessInstance`——十个构建上距离**恒为 15 字节**，目标与插件自己推导的
-   `AccessInstance` RVA 逐字节一致。这是"这里是成就泵，不是别的调用者"的证据；缺了就拒绝。
-
-新增三种拒绝原因，都写进日志：
-`not found (achievements manager unresolved, call site unverified)`、
-`not found (no AccessInstance call beside the update call site)`、
-`not found (the boundary above the guarded call is not a prologue)`。
-另外离线工具现在会校验桩本身（`mov rax,<hook>; jmp rax` 十二个字节 + call 是否真的落到桩上），
-不再只信"hooked"这个结论。
-
-**副作用（必须知道）**：
-- 读档时重建列表，同一帧起 `Update` 就会把**当前局面已经满足条件**的成就解锁——很后期的
-  老档可能一次跳十几个。这是机制必然，不是可选行为。
-- Steam 侧一旦跳了不可撤销；验证请用小号。
-- 重建成功后写档会把 `0x2fbb` 写回去，**这个档就从"废档"变成正常档**，之后不用再修。
-- 由 `achievement_unlocker_probe_only.txt` 一并关闭（probe 模式下只打印定位结果，不装桩）。
-- **插件在跑时 `debug_achievements` 是无效的**：它把管理器 `0x84` 置 1（只模拟、不解锁），
-  而监视循环每 200 ms 会把 `0x84` 清回 0，日志里会看到 `flags ... -> forcing`。那条命令还会
-  顺手清 Steam 统计，本来就不该用。
-- 后端未就绪（`0x85`）时不重复调 `OnGameStart`：那一刻游戏自己的 `Update` 每帧都在重试同一个调用，
-  插件的重试节奏见下面的 r9.2。
-
-### r9.2 加固（2026-11-19）
-
-一次源码审计修掉的三件事，改动只在 `src/`（外加构建标记）。**十个构建上补丁点的命中 RVA 与 r9.1 记录逐位相同**。
-
-1. **旧档修复不再"三次就放弃"**（`unlocker.cpp` 的 `HookAchievementsUpdate`）。原来那个闩锁只在"清单变成非空"
-   时复位，而清单为空的原因不止废档一种——回到主菜单时 `CAchievementsManager::Clear()` 就把计数清 0。这个状态
-   一旦把三次重试烧光，同一局里之后加载的废档就再也不会被重建，正好挡住 r9 想修的那类档。现在换成**永不停止的
-   退避重试**（1s ×3 → 5s ×2 → 之后 30s 一次），并在"清单由非空变空"（= 读档/清档）、经理实例换人时重置回快速档。
-   另外把"先读 `+0x44` 再校验对象"改成先过 `LooksLikeManager`，并且要求 `scope` 非空——`OnGameStart` 一进门就
-   拿 scope 取国家，这个调用点是 r9 新增的，游戏自己只在 `0x85` 置位时才走它。
-2. **`AccessInstance` 的派生加形状校验**（`CallToAccessInstance` / `LooksLikeAccessInstance`）。原来拿补丁 1 命中点
-   `+8` 当 `call`，这只对主签名成立；4.2.4 上补丁 1 走 fallback，`+8` 是那条 call 的位移首字节，万一它恰好是 `E8`
-   且解出镜像内地址，派生结果就被污染，旧档修复会被静默拒绝。现在改成"在命中点前后 32/20 字节内找一个目标像
-   `AccessInstance` 的 `E8`"。注意签名命中的是函数**体内**那条 `mov rax,[slot]`（前面还有 4 字节 `sub rsp,0x28`），
-   不是函数入口，所以形状检查看的是"候选入口之后 16 字节内有没有这条 `mov`"。
-3. **两处写入原子化**（`scan.cpp` + 补丁 4 的编码）。6 字节的读档补丁在 4.5.2/4.5.3 上落在行内第 60 字节：既不在
-   一个 8 字节块里、也不在同一缓存行里，实际走的是普通 `memcpy`，中间态可以解码成 `add [rax],al`——正是 r2 想
-   消灭的形态。改法两步：补丁 4 由"6 个 `90`"改成 `88 88` → `EB 04`（`jmp +4` 跳过那条 store，2 字节永远落在
-   一个 8 字节块内），幂等模式只钉到 `EB 04` 为止、不再钉被跳过的那 4 个字节；`WriteBytes` 同时补上"跨行时按
-   8 字节块从尾部往前写、每次都是对齐原子存储"的兜底路径。实测 4.5.4 / 4.5.2 / 4.2.4 上补丁后为
-   `… 00 EB 04 83 00 00 00 …`，其后指令与相邻字节一字未动，再次扫描报 `already patched`。
-
-离线复验：10 个构建（4.2.4、4.4.1–4.4.6、4.5.1–4.5.4）全部 `OK`，四趟 + 四个漂移检查全过；3.14.* 仍按设计
-`FAILED`（只 dry-run，不写）。**未做实机验证**：本轮只有离线扫描，没有启动游戏、也没有碰 Steam 成就。
-
-## 当前修订 r8（2026-10-19）与兼容范围
-
-按本地 `stellaris_versions` 逐版验证，排除 **3.14.***：**4.2.4、4.4.1–4.4.6、4.5.1、4.5.2**
-共 9 个 Windows x64 构建，均通过 8/8 补丁点、管理器调用点与签名交叉校验、写入、重复扫描、
-显示层开关和四项签名漂移检查。本轮是离线基础测试，未启动游戏，也未验证 Steam 实际成就解锁。
-4.5.0 的下文记录属于历史验证；3.14.* 不在本次适配及验证范围。
-
-生产代码只新增一条 4.4.x 悬浮提示备用签名，并更新 DLL 构建标记。4.4.x 在提示函数内联比较
-`[application+0x320]` 的校验和，而 4.2.4 为 `+0x280`；新签名保留这个明确偏移，修改点仍是
-`test eax,eax` → `xor eax,eax`（`85 C0` → `31 C0`）。六个 4.4.x 构建各唯一命中，紧接的
-不相等分支均引用 `ACHIEVEMENT_TOOLTIP_CHECKSUM`。扫描、唯一性检查、管理器定位和监视逻辑沿用原实现。
-
-| 游戏版本 | 第 8 项补丁 RVA | 管理器槽 RVA |
-|---|---|---|
-| 4.2.4 | `0xE04AC6` | `0x340A8C8` |
-| 4.4.1 | `0xF11ACD` | `0x336B0E8` |
-| 4.4.2 / 4.4.3 | `0xF1192D` | `0x336B0F8` |
-| 4.4.4 | `0xF17E3D` | `0x33775F8` |
-| 4.4.5 | `0xF25E8D` | `0x339DE00` |
-| 4.4.6 | `0xF25F5D` | `0x339DDC0` |
-| 4.5.1 | `0xEA1366` | `0x3154E70` |
-| 4.5.2 | `0xEA1AC6` | `0x3155B38` |
-
-这些 RVA 仅为验证记录，代码没有引入版本地址表。完整输出见发布目录的
-`验证记录_离线扫描.txt`；`validation.json` 记录 DLL、扫描工具和每份 EXE 的 SHA-256。
-
-它解决八件事：前四件对应反编译 `stellaris_4.5_source.cpp` 里成就判定的四个字节，
-接着两件解除铁人模式下的控制台封锁，最后两件是显示层的收尾：
-
-| # | 补丁 | 运行期签名（名字 = 日志里的名字） | 改动 | 作用 |
-|---|------|--------------------------------------|------|------|
-| 1 | mods / 文件校验和 (`mods / file checksum`) | `8B F0 85 C0 41 0F 94 C6` | `85 C0` → `31 C0` | 游戏文件校验和不符时也不禁用成就 |
-| 2 | 控制台 → 存档标记 | `C6 80 FC 00 00 00 01 E8` | `01` → `00` | 执行过控制台命令不再写"作弊"到当前存档 |
-| 3 | 控制台 → 管理器标记 | `C6 80 83 00 00 00 01` | `01` → `00` | 同上（成就管理器的 0x83） |
-| 4 | 读档 → 管理器标记 | `0F B6 8E FC 00 00 00 88 88 83 00 00 00` | `88 88` → `EB 04`（`jmp +4` 跳过那条 store，2 字节；r9.2 起） | 加载旧"作弊"存档不再同步禁用标志 |
-| 5 | 铁人控制台 (`ironman console (idle)`) | 见下 | `01` → `00` | 铁人模式下也能打开控制台并执行命令 |
-| 6 | 铁人控制台 (`ironman console (restore)`) | 见下 | `01` → `00` | 同上（第二处，`CGameIdler::RestoreDeviceObjects`） |
-| 7 | 校验和提示 (`checksum warning (UI)`) | 见下 | `85 C0` → `31 C0` | 版本号里那段校验和不再被标成黄色高亮（纯显示层，可关） |
-| 8 | 校验和提示 (`checksum warning (tooltip)`) | 见下 | `84 C0` → `0C 01` | 悬浮在版本号上时，提示里不再出现"校验码被修改"（纯显示层，可关） |
-
-**改的是哪一处、r7 为什么拆成两个点**：4.5 里"校验和已修改"这套显示逻辑有两个互不相干的
-调用点。补丁 7 命中第一个（社区指南手改的那个 `48 8B 12…85 C0`）：它把版本号括号里那段
-校验和染成黄色高亮——**它并不产生那句文字**。补丁 8 命中第二个：鼠标悬停在版本号上时，
-工具提示（`CGameGraphics::GetToolTip`）调用 `IsChecksumOk()`，不相等就把本地化键
-`ACHIEVEMENT_TOOLTIP_CHECKSUM`（中文本地化 = "§R校验码被修改§!"）追加进提示——
-**玩家真正读到的那句话在这里**。补丁 8 把那处判定强制成"校验和正常"（`test al,al` →
-`or al,1`），提示里就不再显示这句话；补丁 1 保证成就本来就没被禁，所以这句话也本就不成立。
-
-补丁 7/8 都是可选项（日志里显示 `skipped (cosmetic off)` 表示关掉了）：在 DLL 旁边放一个
-`achievement_unlocker_keep_checksum_warning.txt` 空文件即可把两处提示都保留。它们只影响
-"显示哪一段文案"，不影响成就、控制台或任何游戏逻辑。
-
-补丁 5 的签名：
-
-```
-45 38 BE 80 01 00 00 75 ?? 48 8B 05 ?? ?? ?? ?? 48 8B 88 B0 09 00 00
-44 38 B9 1E 01 00 00 75 ?? 40 32 FF EB ?? 40 B7 01
+```text
+Stellaris/
+├── stellaris.exe
+├── dxgi.dll                                      # Proxy DLL from stellaris_mod_injector
+└── injected_mods/
+    └── achievement_unlocker/
+        └── achievement_unlocker.dll
 ```
 
-补丁 6 的签名：
+2. Launch Stellaris normally.
 
-```
-80 BE 80 01 00 00 00 75 ?? 48 8B 05 ?? ?? ?? ?? 48 8B 88 B0 09 00 00
-80 B9 1E 01 00 00 00 75 ?? 32 DB EB ?? B3 01
-```
+### Disabling & Uninstalling
 
-补丁 7 的签名（改的是第 16、17 个字节 `85 C0`）：
+- **Temporarily disable**: Exit Stellaris and create an empty file named `achievement_unlocker.dllnoinject` next to the DLL. Remove it and restart to re-enable.
+- **Uninstall**: Exit Stellaris and delete `injected_mods/achievement_unlocker/`.
 
-```
-48 8B 12 48 8D 0D ?? ?? ?? ?? E8 ?? ?? ?? ?? 85 C0 0F 84 ?? ?? ?? ?? 48 8D
-```
+## Usage & Toggle Files
 
-补丁 8 的签名（改的是第 28、29 个字节 `84 C0`）：
+No INI configuration is required. Optional empty toggle files placed next to `achievement_unlocker.dll` take effect on the next game launch:
 
-```
-48 8B 0D ?? ?? ?? ?? 48 81 C1 10 03 00 00 E8 ?? ?? ?? ?? 48 8B C8
-E8 ?? ?? ?? ?? 84 C0 0F 85 ?? ?? ?? ?? 48 8D 15
-```
+| Toggle File (Next to DLL) | Effect |
+| --- | --- |
+| `achievement_unlocker_probe_only.txt` | **Probe-only mode**: Resolves all patch sites, manager slot, and the old-save repair hook without modifying any memory. |
+| `achievement_unlocker_keep_checksum_warning.txt` | **Keep cosmetic warnings**: Skips the two display-only checksum highlight/tooltip patches while keeping all achievement, console, and old-save features active. |
 
-补丁 8 在 4.2.4 上的备用签名（内联比较版，改的是第 37、38 个字节 `85 C0`）：
+You can also inspect whether an existing `.sav` file contains an active achievement list using the bundled [`check_save.py`](check_save.py) utility (`python check_save.py <save.sav>`).
 
-```
-48 8B 15 ?? ?? ?? ?? 48 81 C2 80 02 00 00 48 83 7A 18 10 72 03
-48 8B 12 48 8D 0D ?? ?? ?? ?? E8 ?? ?? ?? ?? 85 C0 0F 84 ?? ?? ?? ?? 48 8D
-```
+### Important Behavioral Notes
 
-（注：使用deepseek-v4.1-flash编写，harness为Kimi Code）
+- **Immediate unlocks on repaired old saves**: When an old save with an empty achievement list is repaired on load, any achievements whose conditions are already satisfied will unlock on the same tick. Steam unlocks cannot be undone—test on an alternate account if unsure.
+- **`debug_achievements` console command**: Ineffective while this plugin is active because the flag monitor resets the simulation-only debug bit (`+0x84`) back to `0` every 200 ms.
+- **Multiplayer console**: The Ironman console patches clear the shared Ironman/multiplayer console lock bit, though individual commands and multiplayer UI still enforce their own multiplayer restrictions.
 
-### 铁人控制台补丁（5/6）的原理
+## Compatibility
 
-游戏每帧从铁人标志 `[[CGameState]+0x9B0]+0x11E` 推出一个"控制台禁用位"（`联机 || 铁人`），
-然后做两件事：写进 `CConsoleCmdManager+0xA9`（`CConsoleCmdManager::Execute` 会据此拒绝
-**所有**控制台命令），以及置位 `CConsole` 的 stay-hidden 闩锁（`CConsole::Show()` 见它直接
-返回，所以连窗口都打不开）。这就是 `~` 在铁人档里毫无反应的原因。
+| Stellaris Version (Windows x64) | Verification | Notes |
+| --- | --- | --- |
+| `4.5.4` | Offline binary check + r9 main-menu probe | r9 confirmed hook attachment to main menu without loading a save; r9.2 is offline-checked only. |
+| `4.2.4`, `4.4.1`–`4.4.6`, `4.5.1`–`4.5.3` | Offline binary check | All 8 byte patches, manager slot cross-check, drift checks, and old-save repair locator verified offline. |
+| `3.14.*` | Unsupported (excluded by design) | Rejected safely during signature validation; no bytes written. |
 
-补丁 5/6 只改这两处派生的**立即数**（`mov dil,1` / `mov bl,1` → `mov reg,0`，各 1 字节），
-于是禁用位恒为 0：控制台能开、命令能执行。选择改这里而不是 `Execute` 里的判断，是因为
-`Execute` 只管"执行"，界面还有一道 stay-hidden 闸；改派生值一次解决两道闸。
+- **Game files**: Untouched on disk.
+- **Checksum / Achievements**: Does not alter data checksum calculation; bypasses only the achievement/UI gating checks in memory.
+- **Save games**: Standard saves remain compatible after uninstalling; repaired old saves permanently retain the restored achievement list once saved.
+- **Multiplayer**: Not verified in live multiplayer sessions.
 
-**`is_ironman` 触发器不做任何修改**：脚本里 `is_ironman = yes/no` 仍返回真实值，
-存档、成就相关判定也不受影响。
+## Logging & Troubleshooting
 
-副作用：禁用位与"联机禁用"共用，所以联机时的全局控制台封锁同样被解除；但联机侧并未完全
-放开——一部分命令自己还会单独检查联机标志（反编译 3814468 / 3815026 / 3815792），
-联机下还有 `CInGameIdler::ForceHideConsole`（707200）会再次隐藏控制台。
+Each launch overwrites `achievement_unlocker.log` next to the DLL:
 
-另外，DLL 会解析 `CAchievementsManager::AccessInstance()`：先取 1 号补丁点后面的 `call`，
-失败再取 3 号补丁前的 `call`；同时用通配签名独立定位一次静态槽。**只有两条派生结果一致时才
-采用**（只算出一条时，它必须与签名形状逐字节一致才采用），不一致或形状不符就拒绝——只打印
-日志，不进监视循环（把标志写进无关对象是这里最不能接受的失败方式，宁可不用）。槽位确定后，
-每 200 ms 强制维持标志 `80=0, 81=1, 82=1, 83=0, 84=0`；每次写入前还会确认目标对象"看起来
-仍是管理器"（vtable 落在镜像内、`0x81`–`0x84` 是 0/1），否则拒绝写并在日志里说明。这一步是
-跨版本兜底：
+| Log Entry | Meaning |
+| --- | --- |
+| `patched` / `already patched` | Patch site located uniquely and applied (or already active). |
+| `old-save repair hook: hooked (...)` | Old-save achievement list rebuild hook is active. |
+| `rebuilt the active achievement list this save carried none of: N entries` | Successfully restored a legacy save's active achievement list in-game. |
+| `skipped (cosmetic off)` | Display-layer checksum warning patch skipped via `achievement_unlocker_keep_checksum_warning.txt`. |
+| `probe-only mode: resolving and reporting, nothing will be written` | Running in dry-run probe mode. |
+| `not found (...)` | Target signature or cross-check did not match on this build; that site is skipped safely. |
 
-- 注入时机晚于初始化（例如附加到已运行的游戏）时，标志已经变成"禁用"，靠它扳回来；
-- 某个版本改了代码形状、签名找不到时，剩下的补丁点仍生效，日志会逐条说明；
-- 槽位解析不出来、或解出来的对象不像管理器时，只打印日志，一个字节都不写。
+- **Reporting issues**: Include your Stellaris version & checksum, Windows version, and the full `achievement_unlocker.log`.
 
-## 判定链背景（简版）
+## Known Limitations
 
-`CAchievementsManager`（反编译 1.71M 行附近）的 6 个字节：
+- Windows x64 only; `3.14.*` builds are not supported.
+- Steam achievement unlock end-to-end verification and `4.6.x` compatibility have not yet been tested in-game on `r9.2`.
+- Requires restarting the game after adding or removing toggle files.
 
-- `0x81` savegame_ok、`0x82` game_ok（文件校验和）、`0x83` 存档用过作弊、`0x84` 调试成就、
-  `0x85` 后端未就绪、`0x80` 死条件（无写入者）。
-- `IsAchievementsOk` = `!0x84 && 0x81 && 0x82 && !0x83`；`Update` / `OnGameStart` 用同一组
-  条件解锁成就（`0x84` 置位时只模拟、不解锁）。
+## Building from Source
 
-## 关于"游戏文件校验和"校验了哪些文件
+### Requirements
 
-4.5 的 data 校验和由游戏根目录的 `checksum_manifest.txt` 清单驱动：
-`CApplication::CalculateGameFilesChecksum` → `CChecksum::SetupFromManifestFile` →
-`CreateFileList`（用 `VFSEnumerateFiles` 枚举，所以 mod 覆盖/新增进这些虚拟目录的文件也会被算）
-→ 对每个文件 `MD5(文件内容 + 文件路径)`，再混入版本名字符串。
+- Windows x64
+- MinGW-w64 (`g++` in `PATH`, or set `MINGW_BIN`)
 
-4.5.1 的清单内容（逐条）：`common/`（递归，`.txt` / `.shader` / `.csv`）、
-`events/`（递归，`.txt`）、`map/`（递归，`.shader` / `.txt`）。
-`gfx/ interface/ localisation/ sound/ music/ fonts/ dlc/` 等不在清单里。成就判定只比较
-**data 校验和**。
+### Build & Offline Verification
 
-## 与 Steam 指南 / Stellaris-Exe-Checksum-Patcher 的对照（r4 做的功课）
-
-本项目的补丁点与社区方案逐字节对照过，两个 4.5 构建结论一致：
-
-**1 号补丁 = 社区方案的"必需补丁"。** 指南《How to enable Achievements with ANY mod》
-推荐的自动化工具（`r0fld4nc3/Stellaris-Exe-Checksum-Patcher`，
-`src/patch_patterns/patterns.json`）里唯一标了 `"required": true` 的
-`checksum_patch`，其模式 `488D0D.{8}E8.{8}8B.{2}85C0.{2}0F94.{2}E8` 在两个构建里都
-**只命中一处**，命中地址 `0x1B9492` 正是补丁 1 所在指令序列的头部（`8B F0 85 C0
-41 0F 94 C6`）。静态改 exe 和本 DLL 动的是同一个字节。
-
-**指南正文教人手改的字节是另一处（= 本项目的 7 号补丁）。** 指南让人搜
-`48 8B 12 … 85 C0` 再把 `85 C0` 改成 `33 C0`；那处不是成就判定，而是同一段校验和比较的
-**第二个调用点**：它是版本号字符串里那段校验和的着色开关（相等 = 不把校验和染成黄色）。
-它同样各只命中一次（4.5.0 `0xE9FDE7` / 4.5.1 `0xEA0B07`），r4 起一并处理，并留了开关。
-r7 更正了 r4 对这一处的理解：真正写着"校验码被修改"几个字的是**版本号悬浮提示**那条线
-（补丁 8），这一处只负责高亮；两者现在都已覆盖，详见文件头的补丁表。
-（`patterns.json` 里 `checksum_warning` 与 `tooltip_patch` 是同一个模式，所以在 4.5 上
-它们打的是同一处。）
-
-**"exe 校验和"这道检查在 4.5 里没有对应物。** 指南评论区说成就指示灯有三道检查
-（exe 校验和 / mod / 控制台）。实测：32 位十六进制校验和常量在整个 exe 里**只有一个**
-（data 校验和，4.5.0 `0x2336830` / 4.5.1 `0x2337830`，就是根目录 `checksum_manifest.txt`
-的 MD5），全镜像只有 4 处 rip 相对引用指向它，逐个反汇编后分别是：
-
-- `0x1B9492` — 补丁 1 的成就判定（所在函数由 `0x1B6F75` 传入成就管理器）；
-- `0xE9FDDB` — 补丁 7：版本号里校验和的着色（函数 0xE9FC40..0xEA0183）；
-- `0x1776280` — 产出 `none`/`tips`/`full` 文案的显示路径；
-- `0x1ADE67` — `IsChecksumOk()` 谓词（`0x1ADE60`，7 字节），全镜像唯一调用点在
-  版本号悬浮提示函数里（4.5.0 `0xEA0641`，函数 0xEA0290..0xEA0D77），就是补丁 8 的处理对象。
-
-没有任何一处把校验和写进成就管理器。所以"三道检查"落到实处的只有 DLL 已经覆盖的
-**文件校验和**与**控制台**——mod 和文件校验和本来就是同一件事。
-
-（同一条结论在 Linux dump 里也成立：`GetExeChkSum` 的调用者只有遥测上报、上面那串死代码、
-以及多人连接握手的三处日志；`CChecksum::operator==` 会连 name+data+exe 一起比，但只被
-多人兼容性检查调用。成就侧自始至终只读 `GetDataChkSum`。）
-
-## 覆盖度审计：管理器标志字节的每一个写入者
-
-除了上面那次"校验和引用点"穷举，r4 还把 `CAchievementsManager` 的 `+0x81`–`+0x84` 四个标志
-的**所有**写入者找了一遍（Linux dump 全类扫描 + Windows 侧按 `AccessInstance` 的 18 个调用点
-逐个反汇编），结论是 6 个字节补丁覆盖了全部会禁用成就的写入点：
-
-| 偏移 | 写入者 | 条件 | Windows RVA | 覆盖情况 |
-|---|---|---|---|---|
-| `+0x81` | 构造 / `AccessInstance` / `Clear` / `InitFromFile` / `DebugResetAll` | 一律写 **1** | 内联在多处 | 无害（本来就是"允许"） |
-| `+0x82` | `SetValidated(bool)`（唯一实际写入者） | `校验和相符` | `0x1B94D7`（在 `0x1B8EB0` 内） | **补丁 1** |
-| `+0x83` | 控制台命令回调的 lambda | 命令执行成功且非多人 | `0x9225F3` | **补丁 3** |
-| `+0x83` | `CGameState::InitPostRead` | 读档时把 `CGameState+0xFC` 镜像过来 | `0x24A9CC` | **补丁 4** |
-| `+0x84` | `SetDebug(bool)` | 控制台 `debug_achievements` | `0xEBF48A` | 无害（置位反而跳过所有检查） |
-| `+0x80` | **无人写** | — | — | — |
-
-`SetGameOk` / `SetSavegameOk` 在两侧构建里都**没有任何调用者**，`0x81` 也不会被写成 0，
-所以"成就被关掉"只有 `0x82` 变 0 和 `0x83` 变 1 两条路，各自由补丁 1 和补丁 3/4 堵住。
-全 `.text` 里 `mov byte [reg+0x83], imm` 只有 2 处，另一处（`0xB28FA1`）属于另一个
-≥0xcf1 字节的类，从不接触成就管理器单例，已排除。
-
-顺带确认两件与存档有关的事：
-
-- **`I_am_such_a_cheater` 这个 salt 只存在于 Linux 版**：Windows exe 里根本没有这个字符串，
-  也没有带 salt 的校验函数。所以对 Windows 目标而言，存档侧唯一相关的就是 `cheated_on_save`
-  （`CGameState+0xFC`），也就是补丁 2/4 处理的那一个字段。
-- **控制台路径是唯一的**：所有命令都汇入 `CConsole::RunCommandNow` → `CConsoleCmdManager::
-  Execute` → 同一个回调（在 `CInGameIdler` 构造里注册，全局只此一处）。命令失败**不置位**。
-  所以补丁 2/3 天然覆盖全部控制台入口（含 `debugtooltip`、脚本队列、ImGui 调试视图）。
-
-### 已知残留：在"成就被禁用"期间存的档，读回来仍不会解锁
-
-这是审计中唯一没被覆盖的门槛，而且它不是标志位、是**数据**：
-
-- 写档时，`CGameState::WriteMembers` 只有在 `IsAchievementsOk()` 为真时才会写入
-  活跃成就清单（token `0x2fbb`）；成就被禁用期间存的档，这份清单是空/缺失的。
-- 读档时，`CAchievementsManager::OnGameStart(CPdxArray<short> const&)` 只把清单里的条目加进
-  活跃列表，而 `Update()` 只遍历这个活跃列表。于是：**老档 + 补丁齐全，仍然不会跳成就。**
-
-这正好对得上指南评论区说的"存档丢了 `achievement=` 那一行"（应该就是这份清单，
-我们在 token 表里只核实到编号 `0x2fbb`，没能证实它的字符串名）。
-
-DLL 在 r8 及以前**没有**去修它，原因：清单是数据不是立即数，改不了字节；要修得 hook
-`OnGameStart(CPdxArray<short> const&)` 或读档分支，属于"调用游戏函数"的另一类改动。
-**r9 已补上**，走的是"补调 `OnGameStart(CEventScope&)`"这条路，见文件头的《当前修订 r9》。
-仍然保留的替代做法：
-
-- **最简单**：打上补丁后**开新档**，新档会正常写入这份清单；
-- 用 `check_save.py` 看 `achievement markers`：显示 `NONE` 就是这份清单为空（老档），
-  有字段就是好的（新档）。
-
-## 构建
-
-```
-cd achievement_unlocker_src
-build.bat            :: 需要 MinGW-w64 的 g++；不在 PATH 时先 set MINGW_BIN=...
-build.bat --test     :: 重建 DLL/扫描工具，验证本地全部非 3.14.* 版本
-build.bat --publish  :: 同上，通过后同步 DLL、validation.json 和离线日志到发布目录
-```
-
-产物在 `build\achievement_unlocker.dll`，发布副本位于工作区
-`full_releases\achievement_unlocker_dll\`。链接禁用 PE 时间戳，源码和工具链相同可重复构建。
-批量测试记录写入 `build\compatibility\`；也可单独运行 `tools\run_tests.ps1 -VersionsDir <目录>`。
-
-## 离线验证（不需要启动游戏）
-
-```
+```bat
+build.bat
 cd tools
 build_test.bat
-build_test\scan_test.exe <path-to-stellaris.exe>
+build_test\scan_test.exe "X:\Games\Stellaris\stellaris.exe"
 ```
 
-`scan_test` 把 exe 按加载布局映射到内存，然后直接调用 DLL 里同一份扫描/补丁代码，跑四趟：
-dry-run → 写补丁 → 再扫描（幂等检查）→ 关掉显示层补丁再扫一遍（开关自检）。报告里除了补丁
-RVA，还会打印槽位是怎么定下来的（`call site + signature agree` 等），一眼就能看出交叉校验
-是否生效。三个真实构建的输出与预期值一致（1–8 号点补丁字节 RVA，4.2.4 的 8 号点走备用签名）：
+The built DLL is output to `build/achievement_unlocker.dll`.
 
-| 目标 | 1–8 号点 | AccessInstance / 槽位 |
-|---|---|---|
-| 4.5.0 | `0x1B94A0 / 0x9225ED / 0x9225F9 / 0x24A9CC / 0x3329B7 / 0x333D8D / 0xE9FDE7 / 0xEA0646` | `0x5AE7F0 / 0x3153E78` |
-| 4.5.1 | `0x1B94A0 / 0x92290D / 0x922919 / 0x24A9CC / 0x3329B7 / 0x333D8D / 0xEA0B07 / 0xEA1366` | `0x5AE8A0 / 0x3154E70` |
-| 4.2.4（r7） | `0x1A4184 / 0x8C422A / 0x8C4236 / 0x22FCB7 / 0x32440E / 0x325B50 / 0xE04002 / 0xE04AC6` | `0x57A940 / 0x340A8C8` |
+## Credits, License & Disclaimer
 
-两个铁人控制台点在 4.5.0 / 4.5.1 上完全相同；4.2.4 上 1、3、6 号点本来就命中（1 号与 6 号
-走 r5 的备用签名），r6 把其余四个点接上，r7 再加 8 号点（走 4.2.4 专用备用签名）。
-以上为 r7 历史结果；当前发布目录的完整输出已更新为 r8 的 9 个目标版本。
-
-## 历史修订（r7，2026-10-03）
-
-**新增第 8 个补丁点：版本号悬浮提示里的"校验码被修改"（`checksum warning (tooltip)`）。**
-起因：实机验证发现，7 号补丁命中后，鼠标悬停主菜单版本号时，提示里仍然出现"校验码被修改"。
-
-- 定位（4.5.1 实机 + 反汇编）：全 exe 只有一处引用本地化键
-  `ACHIEVEMENT_TOOLTIP_CHECKSUM`（中文本地化 = "§R校验码被修改§!"），位于版本号提示
-  （`CGameGraphics::GetToolTip`，4.5.1 RVA 0xEA0FB0..0xEA1A97）里，由 `IsChecksumOk()`
-  的返回值决定是否追加；而 7 号补丁命中的 0xEA0B07 属于**另一个**函数
-  （0xEA0960..0xEA0EA3），只管版本号字符串里校验和的黄色高亮。r4 把两处当成了同一件事，
-  所以"装了 mod 就看不到'校验和已修改'"这个承诺此前没有真正兑现。
-- 改法：提示函数里 `call IsChecksumOk; test al,al` 的 `test` 由 `84 C0` 改成 `0C 01`
-  （`or al,1`），把这处**显示用**的判定固定成"校验和正常"，提示里就不再追加那句话。
-  校验和的计算与比较一字未动，成就判定（1 号点）是另一条线，不受影响。
-- 4.2.4 的提示函数形状不同：它不调用谓词，而是像 7 号点那样内联比较常量。因此加了一条
-  4.2.4 专用备用签名，改的是内联比较的 `85 C0` → `31 C0`（RVA 0xE04AC6）。
-- 三个构建离线全绿：4.5.0 写 0xEA0646、4.5.1 写 0xEA1366、4.2.4 写 0xE04AC6；
-  4.2.4 上多出一行 `note: checksum warning (tooltip): primary signature gone, a
-  fallback matched`。显示层开关（`achievement_unlocker_keep_checksum_warning.txt`）
-  现在同时管 7、8 两个点。
-- `scan_test` 的第 4 趟与文件头的补丁表同步更新（两个显示层点一起跳过）。
-- 实机验证：装 r7 后正常启动，悬停版本号不再出现"校验码被修改"；日志多一行
-  `checksum warning (tooltip) patched`（4.5.1 上是 `patch byte rva 0xEA1366`）。
-- 构建标记更新为 `r7 2026-10-03`。
-
-## 本次修订（r6，2026-10-03）
-
-**支持 4.2.4（Corvus v4.2.4，构建于 2025-12-10）**：给四个点加了 4.2.4 专用备用签名，
-主签名一字未改。1/3/6 号点在 4.2.4 上原本就能定位（1 号与 6 号走 r5 的备用签名）。
-
-- 动机：离线扫描此前的结论是 3/7 个点定位、4 个点 `signature not found`（工具报
-  `FAILED`）。老支线的 `CGameState` 更小，字段偏移整体前移，于是四个点失配。
-- 4.2.4 上移动的字段（都经反汇编确认）：
-  * `cheated` 标志在 `+0xD4`（4.5 是 `+0xFC`）——同时影响控制台回调的写入与读档镜像；
-  * 铁人判定读 `[this+0x158]`、`[[gs+0x928]+0xEE]`，比较用 `r12b`
-    （4.5 是 `+0x180`、`[+0x9B0]+0x11E`、`r15b`）；
-  * 版本提示串在 `+0x280`，prologue 拼作 `lea rdx,[rsi+0x280]`——裸提示签名在 4.2.4
-    命中两处（提示 + 成就 tooltip，与 4.4.1 是同一情形），只有钉住 prologue 的条目能定位。
-- 新增四条备用签名（`console use -> save flag`、`save load -> manager flag`、
-  `ironman console (idle)`、`checksum warning (UI)`），每条都验过：
-  **4.2.4 只命中一次、4.5.0/4.5.1 命中 0 次**。备用签名只在同名主签名完全找不到时才会被
-  查询，所以 4.5.x 上是零行为变化（离线扫描逐行与 r5 相同，一行 note 都不多）。
-- 铁人 idle 那条的三个 disp 只钉最高字节（与 4.4.1 的两条同风格），字段偏移小幅移动时
-  仍能命中；`scan_test` 的 drift check C 改的就是这个字节，4.2.4 上通过。
-- **顺序有讲究**：4.2.4 的四条放在更松的同名备用签名之前。4.2.4 上松的 ironman 模式会
-  同时命中另一处无关站点，那个多余命中只在"真站点未打补丁"时才会被唯一性规则拒掉；
-  钉得住的条目在前，松的就永远轮不到，被静态补丁改过的 4.2.4 也会如实报告
-  `already patched`，而不是写到别处。
-- 离线验证记录新增第三个目标（4.2.4），三个 exe 全部 `OK`；构建标记更新为
-  `r6 2026-10-03`。
-
-## 本次修订（r5，2026-10-03）
-
-**给四个补丁点加了备用签名（fallback）**：1 号点的寄存器/调用拼写、5/6 号点的结构偏移、
-7 号点的前缀，外加 4.4.1（Pegasus）的三种形态。主签名一字未改，4.5.0/4.5.1 上的补丁 RVA
-与 r4 完全一致。
-
-- `PatchSpec` 增加 `fallback` 标志；`ApplyAll` 分两轮：第一轮只跑主签名，第二轮只跑
-  "主签名完全没找到"的点的备用签名。备用签名走同一条 `TrySite` 路径（唯一命中才写、
-  写入前后校验完全一样），所以它不可能抢走主签名已钉住的地址，自己也会被唯一性规则拒绝；
-  真用上时日志多一行 `note: <补丁点名字>: primary signature gone, a fallback matched`。
-- 依据是社区工具 `Stellaris-Exe-Checksum-Patcher` 的按版本模式库：会漂移的字节是 1 号点
-  `mov` 的寄存器（4.1.6–4.3 是 `8B F8`）与 7 号点的前缀形状。
-- `scan_test` 新增 4 组 drift check（人为制造漂移，要求备用签名落回主签名钉住的同一个
-  字节，这是唯一能证明 delta 正确的方法），两个 4.5 构建都通过；细节见
-  `..\achievement_unlocker_dll\验证记录_离线扫描.txt` 的《跨版本兼容》一节。
-- 构建标记更新为 `r5 2026-10-03`。
-
-## 本次修订（r4，2026-10-03）
-
-**对照 Steam 指南与 Stellaris-Exe-Checksum-Patcher 之后，新增 7 号补丁点（"校验和已修改"
-提示），并把它做成可关的显示层补丁**；1–6 号补丁的字节与 RVA 一字未改。
-（r7 更正：这一处实际只负责版本号里校验和的黄色高亮——真正写着"校验码被修改"字样的
-工具提示是独立的另一处，r7 用 8 号补丁补上；见文件头的补丁表。）
-
-- 新补丁点签名 `48 8B 12 48 8D 0D ?? ?? ?? ?? E8 ?? ?? ?? ?? 85 C0 0F 84 ?? ?? ?? ??
-  48 8D`，把 `85 C0` 改成 `31 C0`——这就是指南正文教人手改的那个字节（指南写作
-  `48 8B 12 … 85 C0` → `33 C0`）。反汇编确认：该比较相等时跳过的是给版本号里那段校验和
-  套高亮色的代码，所以补丁让那段校验和保持普通颜色；校验和本身照算照比，成就判定
-  （1 号点）是完全不同的调用点。
-- 为什么加它：装了 mod、1 号点生效之后，"校验和已修改"这句话就不成立了——成就并没有被
-  禁用，留着只会误导（r3 的使用说明里专门提醒过这一点）。社区两个独立方案都打这一处。
-  它不影响任何游戏逻辑，所以标成"显示层"：在 DLL 旁边放一个
-  `achievement_unlocker_keep_checksum_warning.txt` 就保留原提示。
-- 覆盖度核查（r4 的主要工作）：全 exe 只有**一个** 32 位十六进制校验和常量，只有 4 处代码
-  引用它，其中**只有 1 处**通向成就管理器（= 1 号点），其余 3 处都是显示路径（7 号点、
-  `none`/`tips`/`full` 文案、`IsChecksumOk()` 谓词）。详见上面
-  《与 Steam 指南 / Stellaris-Exe-Checksum-Patcher 的对照》。
-- 另外把管理器 `+0x81`–`+0x84` 四个标志的**所有**写入者穷举了一遍（Windows 侧按
-  `AccessInstance` 的 18 个调用点逐个反汇编），确认 6 个字节补丁覆盖了全部会禁用成就的写入
-  点；`SetGameOk` / `SetSavegameOk` 在两侧构建里都没有调用者，`+0x80` 无人写。见上面
-  《覆盖度审计》。
-- **记录一条已知残留（本轮没修）**：在"成就被禁用"期间存的档，活跃成就清单（token `0x2fbb`）
-  是空的，补齐丁读回来仍然不会解锁。它是数据不是立即数，改不了字节；要修得 hook 游戏函数，
-  没有实机验证手段就不进这个版本。**替代做法是打上补丁后开新档**，细节见《覆盖度审计》。
-- 存档侧另外确认：`I_am_such_a_cheater` 这个 salt 只存在于 Linux 版，Windows exe 里既没有该
-  字符串也没有带 salt 的校验函数，所以 Windows 上存档侧唯一相关的字段就是补丁 2/4 处理的
-  `cheated_on_save`。
-- 离线工具加了第 4 趟：关掉显示层补丁再扫一遍，确认只有 7 号点变成
-  `skipped (cosmetic off)`，其余点不受影响（r7 起两个显示层点都会如此）。
-- 构建标记更新为 `r4 2026-10-03`；日志里补丁名一列的宽度从 26 放宽到 30。
-
-## 本次修订（r3，2026-10-02）
-
-**新增两个补丁点，功能是"铁人模式下也能用控制台"**；原来的四个成就补丁一字未改，
-`is_ironman` 触发器**不做修改**。
-
-- 动机与定位：`CGameIdler::Idle` / `CGameIdler::RestoreDeviceObjects` 每帧把
-  `联机 || 铁人` 写进控制台的禁用位（`CConsoleCmdManager+0xA9`）并置位 stay-hidden 闩锁；
-  `CConsoleCmdManager::Execute`（反编译 7946279）与 `CConsole::Show()`（7907204）据此分别
-  拒绝命令与窗口。补丁 5/6 把这两处 `mov reg,1` 的立即数改成 0（各 1 字节），一次解决
-  "命令执行"和"窗口被隐藏"两道闸。
-- 为什么不改 `Execute` 里的两处条件跳转：那样只放开命令执行，界面仍被 stay-hidden 挡住；
-  而 stay-hidden 是每帧重建的，"定时器写内存"式的兜底在这里不成立。
-- 安全性：补丁 6 所在函数里，被改的寄存器（`bl`）在写入后即死，没有别的用途（反汇编确认）；
-  补丁 5 的寄存器本来就只用于这两件事。
-- 跨版本：两条签名在 4.5.0（`D:\zStudy\stellaris\stellaris_4.5.exe`）与 4.5.1（Steam 版）
-  上**都只命中一次，且 RVA 相同**（补丁字节 `0x3329B7 / 0x333D8D`）；"已打过补丁"的形态在
-  两个构建里都不出现，幂等判定干净。离线验证输出见
-  `..\achievement_unlocker_dll\验证记录_离线扫描.txt`。
-- 副作用：禁用位与"联机禁用"共用，联机下的全局封锁同样被解除；但单个命令若自己检查联机
-  标志（3814468 / 3815026 / 3815792）仍会被拦住。
-- 构建标记更新为 `r3 2026-10-02`（写在日志第一行）。
-
-## 本次修订（r2，2026-09-29）
-
-代码审查后的加固：补丁字节与整体行为不变，修的是"出错时会怎样"。
-
-1. **槽位解析加了交叉校验**：签名派生不再只是"两条 `call` 都失败时的兜底"，而是每次都算，
-   与 `call` 派生的结果比对；不一致或形状不符就拒绝进监视循环（日志里会写出来源与两条 RVA）。
-   之前只有在 `access_instance` 完全拿不到时才会走签名，文档里承诺的第三条路径实际上是死路。
-2. **所有解引用都先做区间校验**：`call` 目标、`FindMovRaxRip` 的 0x20 字节读取窗口、槽位，
-   都要求落在镜像内；之前 `call` 目标不检查就直接解引用。
-3. **监视循环加了"这还是管理器吗"自检**：vtable 在镜像内 **且** `0x81`–`0x84` 恰好是 0/1
-   才写；否则打印一次说明后不再碰它。
-4. **3 号点的幂等模式改自足**：`after` 从 10 字节缩到 7 字节，不再钉住被补丁指令之后那条
-   指令的字节（那条指令一变，就会把"已打过补丁"误报成"找不到"）。
-5. **补丁写入改成单次 8 字节存储**：6 字节的读档补丁原来会被编译成 4+2 两条存储，中间态
-   （`90 90 90 90 00 00`）会解码成一条往 `[rax]` 写内存的指令；现在读取整个 8 字节窗口、
-   合并后一次写出（对齐窗口时架构保证原子，非对齐但同缓存行在 P6 之后实际上也不会撕裂），
-   窗口内与补丁相邻的字节原样写回。（r9.2 把这个点改成 2 字节的 `jmp`，不再需要 8 字节合并；跨行的兜底路径
-   也补上了。）
-6. **签名解析不再静默截断**：`ParseSig` 遇到非法记号返回空，`ApplyAll` 会把这种点报成
-   `bad patch spec`，不会在缩短后的模式上乱写。
-7. **日志路径与时间戳**：模块路径用 1024 缓冲并检测截断（截断就退回相对路径，避免整个日志
-   消失），日志第二行写明实际路径；`g_start` 改成原子变量；`r.ok` 与 `LogPath()` 不再是死代码。
-8. **离线工具的 PE 解析加了边界校验**：畸形/截断的输入不再越界读，`SizeOfHeaders` 也按
-   `SizeOfImage` 夹紧（原来是潜在的越界写）。
-
-加固后重跑了 4.5.0 / 4.5.1 两个构建的离线验证（《验证记录_离线扫描.txt》已按新输出重新生成，
-补丁 RVA 与加固前完全一致），另做了两组台架测试：`WriteBytes` 在 1–16 字节、所有对齐下
-只改目标字节、邻居不变；人为破坏调用点/签名之后，槽位解析按预期拒绝或回退到签名。
-
-## 目录
-
-```
-achievement_unlocker_src/
-├── build.bat              MinGW-w64 构建脚本
-├── README.md              本文件
-├── src/
-│   ├── dllmain.cpp        DllMain → 工作线程（两个开关文件）
-│   ├── unlocker.h/.cpp    八个补丁点 + 标志保持循环
-│   ├── scan.h/.cpp        模式扫描 / 内存写入 / 主模块信息
-│   └── log.h/.cpp         写 achievement_unlocker.log
-└── tools/
-    ├── scan_test.cpp      离线验证工具（映射 exe 后跑真实代码）
-    ├── build_test.bat
-    └── run_tests.ps1     批量基础测试 / 可选发布
-
-achievement_unlocker_dll/
-├── achievement_unlocker.dll
-├── check_save.py                                   存档自检工具（验证用，见使用说明）
-├── 使用说明.md
-├── 验证记录_离线扫描.txt
-├── validation.json       r8 构建与九版基础测试摘要
-└── backup/               各代回退用 DLL + 上一版验证记录
-    ├── achievement_unlocker.dll.bak_before_tooltip_patch        r6（加 8 号点前，回退用）
-    ├── achievement_unlocker.dll.bak_before_corvus_fallbacks     r5（加 4.2.4 备用签名前）
-    ├── achievement_unlocker.dll.bak_before_fallbacks            r4（加备用签名前）
-    ├── achievement_unlocker.dll.bak_before_warning_patch        r3（加显示层补丁前，回退用）
-    ├── achievement_unlocker.dll.bak_before_console_unlock       r2（加铁人控制台补丁前）
-    └── achievement_unlocker.dll.bak_before_hardening            r1（加固前，更早的回退点）
-```
-
-两个开关文件都放在 DLL 旁边（也就是 `injected_mods\`），放上即生效、删掉即恢复：
-
-| 文件 | 作用 |
-|------|------|
-| `achievement_unlocker_probe_only.txt` | 只解析地址、写日志，一个字节都不改 |
-| `achievement_unlocker_keep_checksum_warning.txt` | 保留"校验和已修改"提示（关掉 7/8 号显示层补丁） |
-
+- Uses Windows system libraries only (no third-party runtime dependencies).
+- **Disclaimer**: This is an unofficial community tool and is not affiliated with or endorsed by Paradox Interactive.
